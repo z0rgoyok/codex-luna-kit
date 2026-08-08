@@ -1,0 +1,935 @@
+diff --git a/codex-rs/analytics/src/facts.rs b/codex-rs/analytics/src/facts.rs
+index 0547aa1119471fb50cc295617a3c69c76343f571..1d51e777878b690305414166291a98a4bb32a5cb 100644
+--- a/codex-rs/analytics/src/facts.rs
++++ b/codex-rs/analytics/src/facts.rs
+@@ -353,6 +353,7 @@ pub enum CompactionTrigger {
+ #[serde(rename_all = "snake_case")]
+ pub enum CompactionReason {
+     UserRequested,
++    ModelRequested,
+     ContextLimit,
+     ModelDownshift,
+     CompHashChanged,
+diff --git a/codex-rs/core/src/compact_model_fallback.rs b/codex-rs/core/src/compact_model_fallback.rs
+index 3c4d1f24ea241885b42d3b4211b89a2f33cc04a1..ed2fe591d768b41ef7041dafba1d6bcc1ce14a73 100644
+--- a/codex-rs/core/src/compact_model_fallback.rs
++++ b/codex-rs/core/src/compact_model_fallback.rs
+@@ -29,6 +29,7 @@ pub(crate) fn record_model_fallback(
+ ) {
+     let reason_tag = match reason {
+         CompactionReason::UserRequested => "user_requested",
++        CompactionReason::ModelRequested => "model_requested",
+         CompactionReason::ContextLimit => "context_limit",
+         CompactionReason::ModelDownshift => "model_downshift",
+         CompactionReason::CompHashChanged => "comp_hash_changed",
+diff --git a/codex-rs/core/src/context/token_budget_context.rs b/codex-rs/core/src/context/token_budget_context.rs
+index ea32b437bc1eb3376a183d608abc03ca480f7802..e6e706d33d5fdbd5db1682d36804949ec40ab37d 100644
+--- a/codex-rs/core/src/context/token_budget_context.rs
++++ b/codex-rs/core/src/context/token_budget_context.rs
+@@ -6,6 +6,7 @@ use codex_protocol::protocol::CONTEXT_WINDOW_CLOSE_TAG;
+ use codex_protocol::protocol::CONTEXT_WINDOW_GUIDANCE_CLOSE_TAG;
+ use codex_protocol::protocol::CONTEXT_WINDOW_GUIDANCE_OPEN_TAG;
+ use codex_protocol::protocol::CONTEXT_WINDOW_OPEN_TAG;
++use std::path::PathBuf;
+ use uuid::Uuid;
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -113,17 +114,30 @@ impl ContextualUserFragment for ContextWindowGuidance {
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub(crate) struct TokenBudgetRemainingContext {
+     tokens_left: Option<i64>,
++    percent_remaining: Option<i64>,
++    rollout_path: Option<PathBuf>,
+ }
+ 
+ impl TokenBudgetRemainingContext {
+-    pub(crate) fn new(tokens_left: i64) -> Self {
++    pub(crate) fn new(tokens_left: i64, percent_remaining: i64) -> Self {
+         Self {
+             tokens_left: Some(tokens_left),
++            percent_remaining: Some(percent_remaining),
++            rollout_path: None,
+         }
+     }
+ 
++    pub(crate) fn with_rollout_path(mut self, rollout_path: Option<PathBuf>) -> Self {
++        self.rollout_path = rollout_path;
++        self
++    }
++
+     pub(crate) fn unknown() -> Self {
+-        Self { tokens_left: None }
++        Self {
++            tokens_left: None,
++            percent_remaining: None,
++            rollout_path: None,
++        }
+     }
+ }
+ 
+@@ -143,7 +157,18 @@ impl ContextualUserFragment for TokenBudgetRemainingContext {
+     fn body(&self) -> String {
+         match self.tokens_left {
+             Some(tokens_left) => {
+-                format!("You have {tokens_left} tokens left in this context window.")
++                let percent_remaining = self.percent_remaining.unwrap_or(0);
++                let percent_used = 100_i64.saturating_sub(percent_remaining);
++                let budget = format!(
++                    "Context window: {tokens_left} tokens left, {percent_remaining}% remaining, {percent_used}% used."
++                );
++                match &self.rollout_path {
++                    Some(rollout_path) => format!(
++                        "{budget} Session rollout JSONL: {}. Read it when useful to identify large conversation or tool records; rollout byte size is only an estimate of context usage.",
++                        rollout_path.display()
++                    ),
++                    None => budget,
++                }
+             }
+             None => "You have unknown tokens left in this context window.".to_string(),
+         }
+diff --git a/codex-rs/core/src/session/context_window.rs b/codex-rs/core/src/session/context_window.rs
+index 466175c17d3dd569d202ea4275be0a90c7b9ef4f..317118745a42726326e835e5bf557498c10dfcc9 100644
+--- a/codex-rs/core/src/session/context_window.rs
++++ b/codex-rs/core/src/session/context_window.rs
+@@ -11,6 +11,7 @@ pub(crate) struct ContextWindowTokenStatus {
+     pub(crate) auto_compact_scope_limit: Option<i64>,
+     pub(crate) full_context_window_limit: Option<i64>,
+     pub(crate) base_window_tokens_remaining: Option<i64>,
++    pub(crate) base_window_percent_remaining: Option<i64>,
+     pub(crate) auto_compact_window_prefill_tokens: Option<i64>,
+     pub(crate) full_context_window_limit_reached: bool,
+     pub(crate) token_limit_reached: bool,
+@@ -20,6 +21,18 @@ fn tokens_remaining(limit: Option<i64>, used: i64) -> Option<i64> {
+     limit.map(|limit| limit.saturating_sub(used).max(0))
+ }
+ 
++fn percent_remaining(limit: Option<i64>, used: i64) -> Option<i64> {
++    limit.map(|limit| {
++        if limit <= 0 {
++            return 0;
++        }
++        let remaining = limit.saturating_sub(used).max(0);
++        ((remaining as f64 / limit as f64) * 100.0)
++            .clamp(0.0, 100.0)
++            .round() as i64
++    })
++}
++
+ pub(crate) async fn context_window_token_status(
+     sess: &Session,
+     turn_context: &TurnContext,
+@@ -61,6 +74,13 @@ pub(crate) async fn context_window_token_status(
+     .into_iter()
+     .flatten()
+     .min();
++    let base_window_percent_remaining = [
++        percent_remaining(auto_compact_scope_limit, auto_compact_scope_tokens),
++        percent_remaining(full_context_window_limit, active_context_tokens),
++    ]
++    .into_iter()
++    .flatten()
++    .min();
+ 
+     // Only reserve the fallback buffer when there is a fallback prompt to use it.
+     let auto_compact_fallback_buffer_tokens = turn_context
+@@ -84,6 +104,7 @@ pub(crate) async fn context_window_token_status(
+         auto_compact_scope_limit,
+         full_context_window_limit,
+         base_window_tokens_remaining,
++        base_window_percent_remaining,
+         auto_compact_window_prefill_tokens,
+         full_context_window_limit_reached,
+         token_limit_reached,
+diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
+index 7b02bd51c99f5420fda3f1cd03d4ae3efcc6a432..d5fbd57156841bd210868aa4ea304930ac4c3350 100644
+--- a/codex-rs/core/src/session/mod.rs
++++ b/codex-rs/core/src/session/mod.rs
+@@ -3636,9 +3636,16 @@ impl Session {
+         state.request_new_context_window();
+     }
+ 
+-    pub(crate) async fn take_new_context_window_request(&self) -> bool {
++    pub(crate) async fn request_context_compaction(&self) {
+         let mut state = self.state.lock().await;
+-        state.take_new_context_window_request()
++        state.request_context_compaction();
++    }
++
++    pub(crate) async fn take_context_window_request(
++        &self,
++    ) -> Option<crate::state::ContextWindowRequest> {
++        let mut state = self.state.lock().await;
++        state.take_context_window_request()
+     }
+ 
+     pub(crate) async fn start_new_context_window(
+diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
+index 9d1cec66a450910b4d40ceae141589103a7bea28..1fbd6c77b4c62b66ee02888b8627747a538f0c36 100644
+--- a/codex-rs/core/src/session/turn.rs
++++ b/codex-rs/core/src/session/turn.rs
+@@ -42,6 +42,7 @@ use crate::session::TurnInput;
+ use crate::session::session::Session;
+ use crate::session::step_context::StepContext;
+ use crate::session::turn_context::TurnContext;
++use crate::state::ContextWindowRequest;
+ use crate::stream_events_utils::HandleOutputCtx;
+ use crate::stream_events_utils::TurnItemContributorPolicy;
+ use crate::stream_events_utils::finalize_non_tool_response_item;
+@@ -331,13 +332,33 @@ pub(crate) async fn run_turn(
+                 .await?;
+ 
+             // Construct the input that we will send to the model.
+-            let sampling_request_input: Vec<ResponseItem> = async {
++            let mut sampling_request_input: Vec<ResponseItem> = async {
+                 sess.clone_history()
+                     .await
+                     .for_prompt(&turn_context.model_info.input_modalities)
+             }
+             .instrument(trace_span!("run_turn.prepare_sampling_request_input"))
+             .await;
++            if turn_context.config.features.enabled(Feature::TokenBudget) {
++                let token_status = super::context_window::context_window_token_status(
++                    sess.as_ref(),
++                    turn_context.as_ref(),
++                )
++                .await;
++                if let (Some(tokens_left), Some(percent_remaining)) = (
++                    token_status.base_window_tokens_remaining,
++                    token_status.base_window_percent_remaining,
++                ) {
++                    let rollout_path = sess.current_rollout_path().await.ok().flatten();
++                    sampling_request_input.push(ContextualUserFragment::into(
++                        crate::context::TokenBudgetRemainingContext::new(
++                            tokens_left,
++                            percent_remaining,
++                        )
++                        .with_rollout_path(rollout_path),
++                    ));
++                }
++            }
+ 
+             let responses_metadata = turn_context.turn_metadata_state.to_responses_metadata(
+                 sess.installation_id.clone(),
+@@ -419,8 +440,9 @@ pub(crate) async fn run_turn(
+                     );
+                 }
+ 
+-                let should_roll_over = needs_follow_up
+-                    && (sess.take_new_context_window_request().await || token_limit_reached);
++                let context_window_request = sess.take_context_window_request().await;
++                let should_roll_over =
++                    needs_follow_up && (context_window_request.is_some() || token_limit_reached);
+                 let allow_auto_compact_fallback = !should_roll_over && !token_limit_reached;
+                 super::token_budget::maybe_record(
+                     sess.as_ref(),
+@@ -432,6 +454,16 @@ pub(crate) async fn run_turn(
+ 
+                 // as long as compaction works well in getting us way below the token limit, we shouldn't worry about being in an infinite loop.
+                 if should_roll_over {
++                    let (history_mode, reason) = match context_window_request {
++                        Some(ContextWindowRequest::Compact) => (
++                            CompactionHistoryMode::Summarize,
++                            CompactionReason::ModelRequested,
++                        ),
++                        Some(ContextWindowRequest::NewWindow) | None => (
++                            CompactionHistoryMode::FeatureDefault,
++                            CompactionReason::ContextLimit,
++                        ),
++                    };
+                     if let Err(err) = run_auto_compact(
+                         &sess,
+                         Arc::clone(&step_context),
+@@ -441,7 +473,8 @@ pub(crate) async fn run_turn(
+                             world_state: Arc::clone(&world_state),
+                             step_context: Arc::clone(&step_context),
+                         },
+-                        CompactionReason::ContextLimit,
++                        history_mode,
++                        reason,
+                         CompactionPhase::MidTurn,
+                     )
+                     .await
+@@ -1008,6 +1041,7 @@ async fn run_pre_sampling_compact(
+             /*fallback_step_context*/ None,
+             client_session,
+             InitialContextInjection::DoNotInject,
++            CompactionHistoryMode::FeatureDefault,
+             CompactionReason::ContextLimit,
+             CompactionPhase::PreTurn,
+         )
+@@ -1090,6 +1124,7 @@ async fn maybe_run_previous_model_inline_compact(
+             fallback_step_context,
+             client_session,
+             InitialContextInjection::DoNotInject,
++            CompactionHistoryMode::FeatureDefault,
+             CompactionReason::CompHashChanged,
+             CompactionPhase::PreTurn,
+         )
+@@ -1138,6 +1173,7 @@ async fn maybe_run_previous_model_inline_compact(
+             fallback_step_context,
+             client_session,
+             InitialContextInjection::DoNotInject,
++            CompactionHistoryMode::FeatureDefault,
+             CompactionReason::ModelDownshift,
+             CompactionPhase::PreTurn,
+         )
+@@ -1146,6 +1182,12 @@ async fn maybe_run_previous_model_inline_compact(
+     Ok(())
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum CompactionHistoryMode {
++    FeatureDefault,
++    Summarize,
++}
++
+ #[instrument(
+     level = "trace",
+     skip_all,
+@@ -1157,12 +1199,15 @@ async fn run_auto_compact(
+     fallback_step_context: Option<Arc<StepContext>>,
+     client_session: &mut ModelClientSession,
+     initial_context_injection: InitialContextInjection,
++    history_mode: CompactionHistoryMode,
+     reason: CompactionReason,
+     phase: CompactionPhase,
+ ) -> CodexResult<()> {
+     let turn_context = &step_context.turn;
+     let _profile_guard = turn_context.turn_timing_state.begin_compaction();
+-    if turn_context.config.features.enabled(Feature::TokenBudget) {
++    if history_mode == CompactionHistoryMode::FeatureDefault
++        && turn_context.config.features.enabled(Feature::TokenBudget)
++    {
+         // Compaction is the reset request, so force a new context window
+         // instead of consuming a pending `new_context` tool request.
+         crate::compact_token_budget::run_inline_auto_compact_task(
+diff --git a/codex-rs/core/src/state/auto_compact_window.rs b/codex-rs/core/src/state/auto_compact_window.rs
+index 2571749ed63b205e9e77f217cfc2fc79ddd91d02..4f890ffd689d5333d988ab7c022879397d068db7 100644
+--- a/codex-rs/core/src/state/auto_compact_window.rs
++++ b/codex-rs/core/src/state/auto_compact_window.rs
+@@ -24,6 +24,12 @@ pub(crate) struct AutoCompactWindowSnapshot {
+     pub(crate) prefill_input_tokens: Option<i64>,
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum ContextWindowRequest {
++    NewWindow,
++    Compact,
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ enum AutoCompactWindowPrefill {
+     ServerObserved(i64),
+@@ -34,7 +40,7 @@ enum AutoCompactWindowPrefill {
+ pub(super) struct AutoCompactWindow {
+     window_number: u64,
+     ids: AutoCompactWindowIds,
+-    new_context_window_requested: bool,
++    context_window_request: Option<ContextWindowRequest>,
+     /// Absolute input-token baseline for the current compaction window.
+     ///
+     /// `body_after_prefix` subtracts this from later active-context usage. It is
+@@ -50,7 +56,7 @@ impl AutoCompactWindow {
+         Self {
+             window_number: 0,
+             ids,
+-            new_context_window_requested: false,
++            context_window_request: None,
+             prefill_input_tokens: None,
+             token_budget_reminder_delivered: false,
+             auto_compact_fallback_delivered: false,
+@@ -78,7 +84,7 @@ impl AutoCompactWindow {
+         self.window_number = self.window_number.saturating_add(1);
+         self.ids.previous_window_id = Some(self.ids.window_id);
+         self.ids.window_id = Uuid::now_v7();
+-        self.new_context_window_requested = false;
++        self.context_window_request = None;
+         self.token_budget_reminder_delivered = false;
+         self.auto_compact_fallback_delivered = false;
+         (self.window_number, self.ids)
+@@ -93,13 +99,17 @@ impl AutoCompactWindow {
+     }
+ 
+     pub(super) fn request_new_context_window(&mut self) {
+-        self.new_context_window_requested = true;
++        if self.context_window_request != Some(ContextWindowRequest::Compact) {
++            self.context_window_request = Some(ContextWindowRequest::NewWindow);
++        }
++    }
++
++    pub(super) fn request_context_compaction(&mut self) {
++        self.context_window_request = Some(ContextWindowRequest::Compact);
+     }
+ 
+-    pub(super) fn take_new_context_window_request(&mut self) -> bool {
+-        let requested = self.new_context_window_requested;
+-        self.new_context_window_requested = false;
+-        requested
++    pub(super) fn take_context_window_request(&mut self) -> Option<ContextWindowRequest> {
++        self.context_window_request.take()
+     }
+ 
+     /// Records the request-input side of the first server usage sample. The
+@@ -179,8 +189,18 @@ mod tests {
+         assert!(window.claim_auto_compact_fallback());
+         assert!(!window.claim_auto_compact_fallback());
+         window.request_new_context_window();
+-        assert!(window.take_new_context_window_request());
+-        assert!(!window.take_new_context_window_request());
++        assert_eq!(
++            window.take_context_window_request(),
++            Some(ContextWindowRequest::NewWindow)
++        );
++        assert_eq!(window.take_context_window_request(), None);
++        window.request_new_context_window();
++        window.request_context_compaction();
++        window.request_new_context_window();
++        assert_eq!(
++            window.take_context_window_request(),
++            Some(ContextWindowRequest::Compact)
++        );
+         window.request_new_context_window();
+         let (window_number, ids) = window.advance();
+         assert_eq!(window_number, 4);
+@@ -190,7 +210,7 @@ mod tests {
+         assert_eq!(ids.previous_window_id, Some(restored_window_id));
+         assert_eq!(ids.window_id.get_version_num(), 7);
+         assert_ne!(ids.window_id, restored_window_id);
+-        assert!(!window.take_new_context_window_request());
++        assert_eq!(window.take_context_window_request(), None);
+         assert!(window.claim_token_budget_reminder());
+         assert!(window.claim_auto_compact_fallback());
+ 
+diff --git a/codex-rs/core/src/state/mod.rs b/codex-rs/core/src/state/mod.rs
+index 16297ea4176aca71d38c37f48b23cd9c02234fc6..88a0666fc7ee276714fa7194d848e28c3b5babf8 100644
+--- a/codex-rs/core/src/state/mod.rs
++++ b/codex-rs/core/src/state/mod.rs
+@@ -8,6 +8,7 @@ pub(crate) use crate::tools::ExecutedToolCallRecorder;
+ pub(crate) use additional_context::AdditionalContextStore;
+ pub(crate) use auto_compact_window::AutoCompactWindowIds;
+ pub(crate) use auto_compact_window::AutoCompactWindowSnapshot;
++pub(crate) use auto_compact_window::ContextWindowRequest;
+ pub(crate) use service::SessionServices;
+ pub(crate) use session::SessionState;
+ pub(crate) use turn::ActiveTurn;
+diff --git a/codex-rs/core/src/state/session.rs b/codex-rs/core/src/state/session.rs
+index 28a08ef4d6886a3d47a39f1a20aa46a8e99b5f4c..3abde0fca02dfa2333b338ed5e17ad1baac24cbd 100644
+--- a/codex-rs/core/src/state/session.rs
++++ b/codex-rs/core/src/state/session.rs
+@@ -11,6 +11,7 @@ use super::AdditionalContextStore;
+ use super::auto_compact_window::AutoCompactWindow;
+ use super::auto_compact_window::AutoCompactWindowIds;
+ use super::auto_compact_window::AutoCompactWindowSnapshot;
++use super::auto_compact_window::ContextWindowRequest;
+ use crate::context_manager::ContextManager;
+ use crate::session::PreviousTurnSettings;
+ use crate::session::session::SessionConfiguration;
+@@ -191,8 +192,12 @@ impl SessionState {
+         self.auto_compact_window.request_new_context_window();
+     }
+ 
+-    pub(crate) fn take_new_context_window_request(&mut self) -> bool {
+-        self.auto_compact_window.take_new_context_window_request()
++    pub(crate) fn request_context_compaction(&mut self) {
++        self.auto_compact_window.request_context_compaction();
++    }
++
++    pub(crate) fn take_context_window_request(&mut self) -> Option<ContextWindowRequest> {
++        self.auto_compact_window.take_context_window_request()
+     }
+ 
+     pub(crate) fn start_new_context_window(&mut self) -> (u64, AutoCompactWindowIds) {
+diff --git a/codex-rs/core/src/tools/handlers/compact_context.rs b/codex-rs/core/src/tools/handlers/compact_context.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e72e0b56cac7619bcafd4b667de03be6b91b05c
+--- /dev/null
++++ b/codex-rs/core/src/tools/handlers/compact_context.rs
+@@ -0,0 +1,58 @@
++use crate::function_tool::FunctionCallError;
++use crate::tools::context::FunctionToolOutput;
++use crate::tools::context::ToolInvocation;
++use crate::tools::context::ToolPayload;
++use crate::tools::context::boxed_tool_output;
++use crate::tools::handlers::compact_context_spec::COMPACT_CONTEXT_TOOL_NAME;
++use crate::tools::handlers::compact_context_spec::CompactContextToolArgs;
++use crate::tools::handlers::compact_context_spec::create_compact_context_tool;
++use crate::tools::handlers::parse_arguments;
++use crate::tools::registry::CoreToolRuntime;
++use crate::tools::registry::ToolExecutor;
++use codex_tools::ToolName;
++use codex_tools::ToolSpec;
++
++const COMPACT_CONTEXT_MESSAGE: &str =
++    "Context compaction requested. The active turn will continue from a summarized context window.";
++
++pub struct CompactContextHandler;
++
++impl ToolExecutor<ToolInvocation> for CompactContextHandler {
++    fn tool_name(&self) -> ToolName {
++        ToolName::plain(COMPACT_CONTEXT_TOOL_NAME)
++    }
++
++    fn spec(&self) -> ToolSpec {
++        create_compact_context_tool()
++    }
++
++    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
++        Box::pin(async move {
++            let ToolPayload::Function { arguments } = invocation.payload else {
++                return Err(FunctionCallError::RespondToModel(
++                    "compact_context handler received unsupported payload".to_string(),
++                ));
++            };
++            let args: CompactContextToolArgs = parse_arguments(&arguments)?;
++            if args.reason.trim().is_empty() || args.next_phase.trim().is_empty() {
++                return Err(FunctionCallError::RespondToModel(
++                    "compact_context requires non-empty reason and next_phase".to_string(),
++                ));
++            }
++            if args.preserve.len() > 8 {
++                return Err(FunctionCallError::RespondToModel(
++                    "compact_context preserve must contain at most eight items".to_string(),
++                ));
++            }
++
++            invocation.session.request_context_compaction().await;
++
++            Ok(boxed_tool_output(FunctionToolOutput::from_text(
++                COMPACT_CONTEXT_MESSAGE.to_string(),
++                Some(true),
++            )))
++        })
++    }
++}
++
++impl CoreToolRuntime for CompactContextHandler {}
+diff --git a/codex-rs/core/src/tools/handlers/compact_context_spec.rs b/codex-rs/core/src/tools/handlers/compact_context_spec.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..38fb7e1d5ce98729ff4cb56cf71e6a77ee8ed6ff
+--- /dev/null
++++ b/codex-rs/core/src/tools/handlers/compact_context_spec.rs
+@@ -0,0 +1,57 @@
++use codex_tools::JsonSchema;
++use codex_tools::ResponsesApiTool;
++use codex_tools::ToolSpec;
++use serde::Deserialize;
++use std::collections::BTreeMap;
++
++pub(crate) const COMPACT_CONTEXT_TOOL_NAME: &str = "compact_context";
++
++#[derive(Debug, Deserialize)]
++pub(crate) struct CompactContextToolArgs {
++    pub(crate) reason: String,
++    pub(crate) next_phase: String,
++    #[serde(default)]
++    pub(crate) preserve: Vec<String>,
++}
++
++pub(crate) fn create_compact_context_tool() -> ToolSpec {
++    let properties = BTreeMap::from([
++        (
++            "reason".to_string(),
++            JsonSchema::string(Some(
++                "Why the upcoming phase needs a fresh context budget.".to_string(),
++            )),
++        ),
++        (
++            "next_phase".to_string(),
++            JsonSchema::string(Some(
++                "The context-intensive phase to continue immediately after compaction."
++                    .to_string(),
++            )),
++        ),
++        (
++            "preserve".to_string(),
++            JsonSchema::array(
++                JsonSchema::string(Some(
++                    "A concise requirement, decision, file, failure, or unresolved item that must survive compaction."
++                        .to_string(),
++                )),
++                Some("Up to eight short items that are essential for the next phase.".to_string()),
++            ),
++        ),
++    ]);
++
++    ToolSpec::Function(ResponsesApiTool {
++        name: COMPACT_CONTEXT_TOOL_NAME.to_string(),
++        description: "Summarize the current conversation into a fresh context window and continue the active turn. Before starting a context-intensive phase, call get_context_remaining. Use compact_context at a phase boundary when the remaining budget may not cover that phase with a safety margin. Do not wait for the hard automatic limit."
++            .to_string(),
++        strict: false,
++        defer_loading: None,
++        parameters: JsonSchema::object(
++            properties,
++            Some(vec!["reason".to_string(), "next_phase".to_string()]),
++            Some(false.into()),
++        ),
++        output_schema: None,
++    })
++}
+diff --git a/codex-rs/core/src/tools/handlers/get_context_remaining.rs b/codex-rs/core/src/tools/handlers/get_context_remaining.rs
+index 77f0429722ae929afd1596e60126b228600164f8..89af730ed21ac2c39ed1f9b3431ea1733762c496 100644
+--- a/codex-rs/core/src/tools/handlers/get_context_remaining.rs
++++ b/codex-rs/core/src/tools/handlers/get_context_remaining.rs
+@@ -18,19 +18,24 @@ use serde_json::json;
+ #[derive(Debug, Clone)]
+ struct GetContextRemainingOutput {
+     tokens_left: Option<i64>,
++    percent_remaining: Option<i64>,
+ }
+ 
+ impl GetContextRemainingOutput {
+-    fn new(tokens_left: Option<i64>) -> Self {
+-        Self { tokens_left }
++    fn new(tokens_left: Option<i64>, percent_remaining: Option<i64>) -> Self {
++        Self {
++            tokens_left,
++            percent_remaining,
++        }
+     }
+ 
+     fn fragment(&self) -> String {
+-        match self.tokens_left {
+-            Some(tokens_left) => {
+-                crate::context::TokenBudgetRemainingContext::new(tokens_left).render()
++        match (self.tokens_left, self.percent_remaining) {
++            (Some(tokens_left), Some(percent_remaining)) => {
++                crate::context::TokenBudgetRemainingContext::new(tokens_left, percent_remaining)
++                    .render()
+             }
+-            None => crate::context::TokenBudgetRemainingContext::unknown().render(),
++            _ => crate::context::TokenBudgetRemainingContext::unknown().render(),
+         }
+     }
+ }
+@@ -50,8 +55,13 @@ impl ToolOutput for GetContextRemainingOutput {
+     }
+ 
+     fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
++        let percent_used = self
++            .percent_remaining
++            .map(|remaining| 100_i64.saturating_sub(remaining));
+         json!({
+             "tokens_left": self.tokens_left,
++            "percent_remaining": self.percent_remaining,
++            "percent_used": percent_used,
+         })
+     }
+ }
+@@ -83,6 +93,7 @@ impl ToolExecutor<ToolInvocation> for GetContextRemainingHandler {
+ 
+             Ok(boxed_tool_output(GetContextRemainingOutput::new(
+                 token_status.base_window_tokens_remaining,
++                token_status.base_window_percent_remaining,
+             )))
+         })
+     }
+diff --git a/codex-rs/core/src/tools/handlers/get_context_remaining_spec.rs b/codex-rs/core/src/tools/handlers/get_context_remaining_spec.rs
+index 4ff54243f19f72662d41d75a5a45160a6173e0e5..610b6f503b03bfb9fd116382b04ef323f77e8c76 100644
+--- a/codex-rs/core/src/tools/handlers/get_context_remaining_spec.rs
++++ b/codex-rs/core/src/tools/handlers/get_context_remaining_spec.rs
+@@ -10,7 +10,8 @@ pub(crate) const GET_CONTEXT_REMAINING_TOOL_NAME: &str = "get_context_remaining"
+ pub fn create_get_context_remaining_tool() -> ToolSpec {
+     ToolSpec::Function(ResponsesApiTool {
+         name: GET_CONTEXT_REMAINING_TOOL_NAME.to_string(),
+-        description: "Get the remaining tokens in the current context window.".to_string(),
++        description: "Get the remaining token and percentage budget in the current context window. Call this before starting a context-intensive phase such as repository-wide investigation, multi-file implementation, extensive testing, or multi-agent work."
++            .to_string(),
+         strict: false,
+         defer_loading: None,
+         parameters: JsonSchema::object(BTreeMap::new(), /*required*/ None, Some(false.into())),
+@@ -28,9 +29,23 @@ fn get_context_remaining_output_schema() -> Value {
+                     { "type": "null" }
+                 ],
+                 "description": "Remaining tokens in the current context window, or null when unavailable."
++            },
++            "percent_remaining": {
++                "anyOf": [
++                    { "type": "integer" },
++                    { "type": "null" }
++                ],
++                "description": "Percentage of the active context budget remaining, or null when unavailable."
++            },
++            "percent_used": {
++                "anyOf": [
++                    { "type": "integer" },
++                    { "type": "null" }
++                ],
++                "description": "Percentage of the active context budget consumed, or null when unavailable."
+             }
+         },
+-        "required": ["tokens_left"],
++        "required": ["tokens_left", "percent_remaining", "percent_used"],
+         "additionalProperties": false
+     })
+ }
+diff --git a/codex-rs/core/src/tools/handlers/mod.rs b/codex-rs/core/src/tools/handlers/mod.rs
+index f64706e868a9795c3557efc34f9ccd4069f02344..da90732bd36164508cd5e4ab9dd8f8f6e4583b8f 100644
+--- a/codex-rs/core/src/tools/handlers/mod.rs
++++ b/codex-rs/core/src/tools/handlers/mod.rs
+@@ -1,5 +1,7 @@
+ pub(crate) mod apply_patch;
+ pub(crate) mod apply_patch_spec;
++mod compact_context;
++pub(crate) mod compact_context_spec;
+ mod current_time;
+ mod dynamic;
+ pub(crate) mod extension_tools;
+@@ -55,6 +57,7 @@ pub(crate) use crate::tools::code_mode::CodeModeWaitHandler;
+ pub use apply_patch::ApplyPatchHandler;
+ use codex_protocol::models::AdditionalPermissionProfile;
+ use codex_protocol::protocol::AskForApproval;
++pub use compact_context::CompactContextHandler;
+ pub use current_time::CurrentTimeHandler;
+ pub use dynamic::DynamicToolHandler;
+ pub use get_context_remaining::GetContextRemainingHandler;
+diff --git a/codex-rs/core/src/tools/spec_plan.rs b/codex-rs/core/src/tools/spec_plan.rs
+index 0fcce894877286cea6032dacc9f1d97353bf8757..442c67789e51a136c6fae093c115f4c86fbfd760 100644
+--- a/codex-rs/core/src/tools/spec_plan.rs
++++ b/codex-rs/core/src/tools/spec_plan.rs
+@@ -11,6 +11,7 @@ use crate::tools::effective_tool_mode;
+ use crate::tools::handlers::ApplyPatchHandler;
+ use crate::tools::handlers::CodeModeExecuteHandler;
+ use crate::tools::handlers::CodeModeWaitHandler;
++use crate::tools::handlers::CompactContextHandler;
+ use crate::tools::handlers::CurrentTimeHandler;
+ use crate::tools::handlers::DynamicToolHandler;
+ use crate::tools::handlers::ExecCommandHandler;
+@@ -965,6 +966,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
+     }
+ 
+     if features.enabled(Feature::TokenBudget) {
++        registry.add_with_exposure(CompactContextHandler, ToolExposure::DirectModelOnly);
+         registry.add_with_exposure(NewContextWindowHandler, ToolExposure::DirectModelOnly);
+         registry.add(GetContextRemainingHandler);
+     }
+diff --git a/codex-rs/core/tests/suite/code_mode.rs b/codex-rs/core/tests/suite/code_mode.rs
+index dc49f8491964748505e95fe4bc27b265fd2bba14..b807704af362923aba977d36f0a59df5a79a9b64 100644
+--- a/codex-rs/core/tests/suite/code_mode.rs
++++ b/codex-rs/core/tests/suite/code_mode.rs
+@@ -1512,12 +1512,13 @@ text(JSON.stringify(result));
+         Some(false),
+         "exec get_context_remaining call failed unexpectedly: {output}"
+     );
+-
+     let parsed: Value = serde_json::from_str(&output)?;
+     assert_eq!(
+         parsed,
+         serde_json::json!({
+             "tokens_left": 9000,
++            "percent_remaining": 100,
++            "percent_used": 0,
+         })
+     );
+ 
+diff --git a/codex-rs/core/tests/suite/multi_agent_mode.rs b/codex-rs/core/tests/suite/multi_agent_mode.rs
+index 585e63bdd88684970699bae2479bc19e26e3343a..c64f8af3856dea8fd51c4e0f08697a00b47c2721 100644
+--- a/codex-rs/core/tests/suite/multi_agent_mode.rs
++++ b/codex-rs/core/tests/suite/multi_agent_mode.rs
+@@ -93,7 +93,7 @@ async fn submit_turn(
+ }
+ 
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+-async fn ultra_reasoning_uses_max_and_proactive_mode() -> Result<()> {
++async fn ultra_reasoning_uses_xhigh_and_proactive_mode() -> Result<()> {
+     skip_if_no_network!(Ok(()));
+ 
+     let server = start_mock_server().await;
+@@ -113,7 +113,7 @@ async fn ultra_reasoning_uses_max_and_proactive_mode() -> Result<()> {
+     let request = response.single_request();
+     assert_eq!(
+         request.body_json()["reasoning"]["effort"].as_str(),
+-        Some("max")
++        Some("xhigh")
+     );
+     let input = request.input();
+     let texts = developer_texts(&input);
+@@ -376,7 +376,7 @@ async fn leaving_ultra_after_cold_resume_emits_explicit_mode() -> Result<()> {
+                 .as_str()
+                 .map(str::to_string),
+         ),
+-        (Some("max".to_string()), Some("high".to_string()))
++        (Some("xhigh".to_string()), Some("high".to_string()))
+     );
+     let resumed_input = requests[1].input();
+     let texts = developer_texts(&resumed_input);
+@@ -393,7 +393,7 @@ async fn leaving_ultra_after_cold_resume_emits_explicit_mode() -> Result<()> {
+ }
+ 
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+-async fn ultra_on_multi_agent_v1_uses_max_without_mode_instructions() -> Result<()> {
++async fn ultra_on_multi_agent_v1_uses_xhigh_without_mode_instructions() -> Result<()> {
+     skip_if_no_network!(Ok(()));
+ 
+     let server = start_mock_server().await;
+@@ -415,7 +415,7 @@ async fn ultra_on_multi_agent_v1_uses_max_without_mode_instructions() -> Result<
+     let request = response.single_request();
+     assert_eq!(
+         request.body_json()["reasoning"]["effort"].as_str(),
+-        Some("max")
++        Some("xhigh")
+     );
+     let input = request.input();
+     let texts = developer_texts(&input);
+diff --git a/codex-rs/core/tests/suite/token_budget.rs b/codex-rs/core/tests/suite/token_budget.rs
+index 696817ad7ca1eaaa4db87b5512aac35b3488fd09..7f8502437321fa97b57d6d58be4768ba2c45d5f2 100644
+--- a/codex-rs/core/tests/suite/token_budget.rs
++++ b/codex-rs/core/tests/suite/token_budget.rs
+@@ -83,6 +83,14 @@ fn token_budget_contexts(request: &ResponsesRequest) -> Vec<String> {
+         .collect()
+ }
+ 
++fn context_budget_snapshots(request: &ResponsesRequest) -> Vec<String> {
++    request
++        .message_input_texts("developer")
++        .into_iter()
++        .filter(|text| text.starts_with("Context window: "))
++        .collect()
++}
++
+ fn token_budget_window_ids(text: &str, agent_name: &str) -> (String, Option<String>, String) {
+     let captures = assert_regex_match(
+         &format!(
+@@ -927,7 +935,21 @@ async fn get_context_remaining_returns_token_budget_remaining_fragment() -> Resu
+         "get_context_remaining should be exposed when token budget is enabled"
+     );
+ 
+-    let remaining_context = "You have 6500 tokens left in this context window.".to_string();
++    let remaining_context =
++        "Context window: 6500 tokens left, 72% remaining, 28% used.".to_string();
++    let initial_snapshots = context_budget_snapshots(&requests[0]);
++    assert_eq!(initial_snapshots.len(), 1);
++    assert!(
++        initial_snapshots[0]
++            .starts_with("Context window: 9000 tokens left, 100% remaining, 0% used.")
++    );
++    assert!(initial_snapshots[0].contains("Session rollout JSONL: "));
++    let follow_up_snapshots = context_budget_snapshots(&requests[1]);
++    assert_eq!(follow_up_snapshots.len(), 1);
++    assert!(
++        follow_up_snapshots[0].ends_with("72% remaining, 28% used."),
++        "the follow-up request should expose the current percentage budget"
++    );
+     let token_budgets = token_budget_contexts(&requests[1]);
+     assert_eq!(token_budgets.len(), 1);
+     token_budget_window_ids(&token_budgets[0], "/root");
+@@ -994,7 +1016,8 @@ async fn get_context_remaining_uses_body_after_prefix_window() -> Result<()> {
+         "get_context_remaining should be exposed when token budget is enabled"
+     );
+ 
+-    let remaining_context = "You have 6500 tokens left in this context window.".to_string();
++    let remaining_context =
++        "Context window: 6500 tokens left, 74% remaining, 26% used.".to_string();
+     assert_eq!(
+         requests[2].function_call_output_content_and_success(call_id),
+         Some((Some(remaining_context), None))
+@@ -1003,6 +1026,97 @@ async fn get_context_remaining_uses_body_after_prefix_window() -> Result<()> {
+     Ok(())
+ }
+ 
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn model_can_request_summarizing_compaction_mid_turn() -> Result<()> {
++    skip_if_no_network!(Ok(()));
++
++    let server = start_mock_server().await;
++    let call_id = "compact-context-call";
++    let responses = mount_sse_sequence(
++        &server,
++        vec![
++            sse(vec![
++                ev_response_created("resp-1"),
++                ev_function_call(
++                    call_id,
++                    "compact_context",
++                    &json!({
++                        "reason": "The implementation phase will consume substantial context.",
++                        "next_phase": "Implement and verify the cross-crate change.",
++                        "preserve": [
++                            "Keep the accepted architecture.",
++                            "Keep the current worktree state."
++                        ]
++                    })
++                    .to_string(),
++                ),
++                ev_completed("resp-1"),
++            ]),
++            sse(vec![
++                ev_response_created("resp-2"),
++                ev_assistant_message("msg-2", "continued after model-requested compaction"),
++                ev_completed("resp-2"),
++            ]),
++        ],
++    )
++    .await;
++    let compacted_history = vec![codex_protocol::models::ResponseItem::Compaction {
++        id: None,
++        encrypted_content: "MODEL_REQUESTED_COMPACTION".to_string(),
++        internal_chat_message_metadata_passthrough: None,
++    }];
++    let compact = mount_compact_json_once(&server, json!({ "output": compacted_history })).await;
++
++    let mut model_provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
++    model_provider.base_url = Some(format!("{}/v1", server.uri()));
++    model_provider.supports_websockets = false;
++
++    let test = test_codex()
++        .with_config(move |config| {
++            config.model_provider = model_provider;
++            config.model_context_window = Some(CONFIGURED_CONTEXT_WINDOW);
++            config
++                .features
++                .enable(Feature::TokenBudget)
++                .expect("test config should allow token budget");
++            config
++                .features
++                .disable(Feature::RemoteCompactionV2)
++                .expect("test config should allow remote compaction v2 override");
++        })
++        .build(&server)
++        .await?;
++
++    test.submit_turn("prepare and perform a large implementation")
++        .await?;
++
++    let requests = responses.requests();
++    assert_eq!(requests.len(), 2);
++    assert!(
++        tool_names(&requests[0])
++            .iter()
++            .any(|name| name == "compact_context"),
++        "compact_context should be exposed when token budget is enabled"
++    );
++    let compact_request = compact.single_request();
++    assert_eq!(
++        compact_request.function_call_output_content_and_success(call_id),
++        Some((
++            Some(
++                "Context compaction requested. The active turn will continue from a summarized context window."
++                    .to_string(),
++            ),
++            None,
++        ))
++    );
++    assert!(
++        requests[1].body_contains_text("MODEL_REQUESTED_COMPACTION"),
++        "the active turn should continue with the compacted history"
++    );
++
++    Ok(())
++}
++
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn get_context_remaining_returns_unknown_when_threshold_is_unbounded() -> Result<()> {
+     skip_if_no_network!(Ok(()));
+diff --git a/codex-rs/features/src/lib.rs b/codex-rs/features/src/lib.rs
+index aaaa5b5a3a6ce6e093aff8990a936752c9815470..c2e18c066bd8bf944eb7a0011489880706d4de49 100644
+--- a/codex-rs/features/src/lib.rs
++++ b/codex-rs/features/src/lib.rs
+@@ -1358,7 +1358,7 @@ pub const FEATURES: &[FeatureSpec] = &[
+         id: Feature::TokenBudget,
+         key: "token_budget",
+         stage: Stage::UnderDevelopment,
+-        default_enabled: false,
++        default_enabled: true,
+     },
+     FeatureSpec {
+         id: Feature::RolloutBudget,

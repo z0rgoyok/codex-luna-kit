@@ -1,0 +1,190 @@
+diff --git a/codex-rs/core/src/client.rs b/codex-rs/core/src/client.rs
+index 0253d324c56a4e3de7a66a87c12709903b353350..81b66cea8905200623e5db66b8716d352e94ce15 100644
+--- a/codex-rs/core/src/client.rs
++++ b/codex-rs/core/src/client.rs
+@@ -175,7 +175,7 @@ pub(crate) struct CompactConversationRequestSettings {
+ 
+ fn reasoning_effort_for_request(effort: ReasoningEffortConfig) -> ReasoningEffortConfig {
+     match effort {
+-        ReasoningEffortConfig::Ultra => ReasoningEffortConfig::Max,
++        ReasoningEffortConfig::Ultra => ReasoningEffortConfig::XHigh,
+         effort => effort,
+     }
+ }
+diff --git a/codex-rs/core/src/client_tests.rs b/codex-rs/core/src/client_tests.rs
+index ff7c087cd52716066db938123bbce33ab64e24c4..d64b92abbf7681b6a404d021438cbc4f5ab7da80 100644
+--- a/codex-rs/core/src/client_tests.rs
++++ b/codex-rs/core/src/client_tests.rs
+@@ -288,13 +288,13 @@ fn test_session_telemetry() -> SessionTelemetry {
+ }
+ 
+ #[test]
+-fn ultra_reasoning_uses_max_for_requests() {
++fn ultra_reasoning_uses_xhigh_for_requests() {
+     assert_eq!(
+         (
+             super::reasoning_effort_for_request(ReasoningEffort::Ultra),
+             super::reasoning_effort_for_request(ReasoningEffort::High),
+         ),
+-        (ReasoningEffort::Max, ReasoningEffort::High,)
++        (ReasoningEffort::XHigh, ReasoningEffort::High,)
+     );
+ }
+ 
+diff --git a/codex-rs/login/src/auth/storage.rs b/codex-rs/login/src/auth/storage.rs
+index ae195f3bff62b617bc56ea12e02a5b567417fcad..1bec65d24950d96da6db21d64bab7e1818518b27 100644
+--- a/codex-rs/login/src/auth/storage.rs
++++ b/codex-rs/login/src/auth/storage.rs
+@@ -5,6 +5,7 @@ use serde::Serialize;
+ use sha2::Digest;
+ use sha2::Sha256;
+ use std::collections::HashMap;
++use std::env;
+ use std::fmt::Debug;
+ use std::fs::File;
+ use std::fs::OpenOptions;
+@@ -35,6 +36,8 @@ use codex_secrets::SecretsBackendKind;
+ use codex_secrets::SecretsManager;
+ use once_cell::sync::Lazy;
+ 
++const CODEX_AUTH_HOME_ENV_VAR: &str = "CODEX_AUTH_HOME";
++
+ /// Expected structure for $CODEX_HOME/auth.json.
+ #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+ pub struct AuthDotJson {
+@@ -147,8 +150,26 @@ impl From<AgentIdentityJwtClaims> for AgentIdentityAuthRecord {
+     }
+ }
+ 
++fn resolve_auth_home(codex_home: &Path) -> PathBuf {
++    let Some(auth_home) = env::var_os(CODEX_AUTH_HOME_ENV_VAR)
++        .filter(|value| !value.is_empty())
++        .map(PathBuf::from)
++    else {
++        return codex_home.to_path_buf();
++    };
++
++    if auth_home.is_absolute() {
++        auth_home
++    } else {
++        warn!(
++            "ignoring relative {CODEX_AUTH_HOME_ENV_VAR}; authorization remains under CODEX_HOME"
++        );
++        codex_home.to_path_buf()
++    }
++}
++
+ pub(super) fn get_auth_file(codex_home: &Path) -> PathBuf {
+-    codex_home.join("auth.json")
++    resolve_auth_home(codex_home).join("auth.json")
+ }
+ 
+ pub(super) fn delete_file_if_exists(codex_home: &Path) -> std::io::Result<bool> {
+@@ -501,7 +522,12 @@ pub(super) fn create_auth_storage(
+     keyring_backend_kind: AuthKeyringBackendKind,
+ ) -> Arc<dyn AuthStorageBackend> {
+     let keyring_store: Arc<dyn KeyringStore> = Arc::new(DefaultKeyringStore);
+-    create_auth_storage_with_store(codex_home, mode, keyring_store, keyring_backend_kind)
++    create_auth_storage_with_store(
++        resolve_auth_home(&codex_home),
++        mode,
++        keyring_store,
++        keyring_backend_kind,
++    )
+ }
+ 
+ fn create_auth_storage_with_store(
+diff --git a/codex-rs/models-manager/models.json b/codex-rs/models-manager/models.json
+index 9dfc0a3910664baae0db75ebd2f468f32c533f89..d18077b8f0aca643c99155840cf14e2f7f457891 100644
+--- a/codex-rs/models-manager/models.json
++++ b/codex-rs/models-manager/models.json
+@@ -244,7 +244,7 @@
+       },
+       "supports_parallel_tool_calls": true,
+       "tool_mode": "code_mode_only",
+-      "multi_agent_version": "v1",
++      "multi_agent_version": "v2",
+       "use_responses_lite": true,
+       "include_skills_usage_instructions": false,
+       "include_plugin_usage_instructions": true,
+@@ -278,6 +278,10 @@
+         {
+           "effort": "max",
+           "description": "Maximum reasoning depth for the hardest problems"
++        },
++        {
++          "effort": "ultra",
++          "description": "Maximum reasoning with automatic task delegation"
+         }
+       ],
+       "shell_type": "shell_command",
+diff --git a/codex-rs/models-manager/src/manager.rs b/codex-rs/models-manager/src/manager.rs
+index 45835c37cd41d28c3a6c038a3e77a1369621562a..22b22dc62f9fbbff57831453c2e0c7b35df289e4 100644
+--- a/codex-rs/models-manager/src/manager.rs
++++ b/codex-rs/models-manager/src/manager.rs
+@@ -14,6 +14,8 @@ use codex_protocol::openai_models::ModelInfo;
+ use codex_protocol::openai_models::ModelPreset;
+ use codex_protocol::openai_models::ModelVisibility;
+ use codex_protocol::openai_models::ModelsResponse;
++use codex_protocol::openai_models::ReasoningEffort;
++use codex_protocol::protocol::MultiAgentVersion;
+ use std::fmt;
+ use std::future::Future;
+ use std::path::PathBuf;
+@@ -444,6 +446,7 @@ impl OpenAiModelsManager {
+ 
+     /// Replace the cached remote models and rebuild the derived presets list.
+     async fn apply_remote_models(&self, models: Vec<ModelInfo>) {
++        let models = Self::merge_bundled_capability_overlays(models);
+         // Use the remote models list as the source of truth if it contains at least one
+         // non-hidden model and the user is using ChatGPT auth.
+         let should_use_remote_models_only = !models.is_empty()
+@@ -474,6 +477,48 @@ impl OpenAiModelsManager {
+         *self.remote_models.write().await = existing_models;
+     }
+ 
++    /// Preserve explicitly bundled experimental model capabilities when a remote
++    /// catalog refresh contains the model but omits those local capabilities.
++    fn merge_bundled_capability_overlays(mut remote_models: Vec<ModelInfo>) -> Vec<ModelInfo> {
++        let bundled_models = load_remote_models_from_file().unwrap_or_default();
++
++        for remote in &mut remote_models {
++            let Some(bundled) = bundled_models
++                .iter()
++                .find(|bundled| bundled.slug == remote.slug)
++            else {
++                continue;
++            };
++
++            let has_capability_overlay = bundled
++                .supported_reasoning_levels
++                .iter()
++                .any(|preset| preset.effort == ReasoningEffort::Ultra)
++                || bundled.multi_agent_version == Some(MultiAgentVersion::V2);
++            if !has_capability_overlay {
++                continue;
++            }
++
++            for bundled_preset in &bundled.supported_reasoning_levels {
++                if remote
++                    .supported_reasoning_levels
++                    .iter()
++                    .all(|remote_preset| remote_preset.effort != bundled_preset.effort)
++                {
++                    remote
++                        .supported_reasoning_levels
++                        .push(bundled_preset.clone());
++                }
++            }
++
++            if bundled.multi_agent_version == Some(MultiAgentVersion::V2) {
++                remote.multi_agent_version = bundled.multi_agent_version;
++            }
++        }
++
++        remote_models
++    }
++
+     /// Attempt to satisfy the refresh from the cache when it matches the provider and TTL.
+     async fn try_load_cache(&self) -> bool {
+         let Some(cache) = self.cache.as_ref() else {
