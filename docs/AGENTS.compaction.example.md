@@ -1,7 +1,9 @@
 ## Model-managed context compaction
 
-- Before a context-intensive phase, call `get_context_remaining`. Treat broad repository investigation, multi-file implementation, extensive testing, and multi-agent work as context-intensive.
-- Compact only when the remaining window cannot fit the next phase with a 20–30% safety margin. Reaching a fixed percentage or merely finishing a phase is not enough.
+- Before a context-intensive phase, call `get_context_remaining` and estimate the nearest indivisible phase from a concrete plan: files to inspect or change, expected tool calls, verification, and subagent work. Treat broad repository investigation, multi-file implementation, extensive testing, and multi-agent work as context-intensive.
+- Compact only when the remaining window cannot fit both the entire nearest indivisible phase and a reserve for completing it, verifying the result, updating the checkpoint, and sending the required pre-compaction message. Use 5–10% of the full window as a reference reserve, with a minimum of 15K tokens and, for large windows, normally a maximum of 25K unless concrete phase risks justify more.
+- If the expected phase and reserve fit, perform the phase without compacting first and reassess after the next completed material block. Split a divisible phase into material blocks and estimate only the nearest block, not the entire remaining task.
+- Finishing a phase, reaching a fixed percentage, or making an unsupported estimate of high future usage is not by itself a reason to compact.
 - Keep one checkpoint outside the indexed worktree. Resolve its path once with `git rev-parse --path-format=absolute --git-path codex-checkpoints/<thread-id>.md`.
 - Use Markdown with YAML front matter containing `schema: codex-checkpoint/v1`, `thread_id`, `workspace`, `updated_at`, `status`, `phase`, `branch`, `head`, and exactly one executable `next` action.
 - The checkpoint body contains `Goal`, `Values and invariants`, `Decisions`, `Evidence`, `Work state`, `Agents and roles`, `Risks and open questions`, and `Resume protocol`. Store conclusions and verifiable evidence, never private reasoning, secrets, tokens, or large raw logs.
