@@ -21,7 +21,8 @@ To isolate tasks and configuration as well, pass a different absolute directory 
 - `scripts/apply-and-build.sh`: validates the upstream revision, applies the patch, builds Codex, and ad-hoc signs the binary.
 - `scripts/create-luna-app.sh`: copies the locally installed official app, injects the custom Codex binary, creates an independent profile, and signs the new bundle.
 - `scripts/ultra-luna-launcher.m`: early native launcher required by Chromium 151+ to set a distinct `--user-data-dir` before Electron starts.
-- `docs/AGENTS.compaction.example.md`: optional global/project instructions for disciplined checkpoints and compaction.
+- `skills/manage-context-handoff`: the complete checkpoint, phase-boundary, compaction, recovery, and CodeGraph resume-query protocol.
+- `docs/AGENTS.compaction.example.md`: the minimal global/project bootstrap that makes loading the skill mandatory.
 - `CREDITS.md`: project authorship and upstream attribution.
 
 ## Requirements
@@ -98,14 +99,22 @@ This section applies only when the binary was built with `--with-smart-compact`.
 token_budget = true
 ```
 
-Merge `docs/AGENTS.compaction.example.md` into either global `~/.codex/AGENTS.md` or a project's `AGENTS.md` to make checkpointing and user-visible compact reasons mandatory. Do not install those instructions when using the base-only build because its compact tools are intentionally absent.
+Install the bundled skill into the Codex home used by the Luna app:
+
+```bash
+LUNA_CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
+mkdir -p "$LUNA_CODEX_HOME/skills"
+ditto skills/manage-context-handoff "$LUNA_CODEX_HOME/skills/manage-context-handoff"
+```
+
+Then merge `docs/AGENTS.compaction.example.md` into either the global `AGENTS.md` in that Codex home or a project's `AGENTS.md`. The AGENTS fragment intentionally contains only bootstrap guardrails; the full procedure lives in the skill and is loaded when needed. Do not install the skill or those instructions when using the base-only build because its compact tools are intentionally absent.
 
 Runtime smoke checks:
 
 1. Select `gpt-5.6-luna` in a new task.
 2. Ask the model to call `get_context_remaining` and report its exact result.
 3. Confirm the tool reports token and percentage values.
-4. Test `compact_context` only in a disposable task after writing the checkpoint required by the AGENTS instructions.
+4. Test `compact_context` only in a disposable task after loading `manage-context-handoff` and writing its required checkpoint.
 5. Confirm the task resumes from the checkpoint and publishes its post-compact plan.
 
 ## Updating after ChatGPT.app changes

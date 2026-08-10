@@ -1,0 +1,4 @@
+interface:
+  display_name: "Context Handoff"
+  short_description: "Сохраняет состояние длинных задач между окнами"
+  default_prompt: "Use $manage-context-handoff to preserve and restore this task across context windows."
